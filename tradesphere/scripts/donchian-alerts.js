@@ -36,9 +36,9 @@ const ALL_SYSTEMS = [
 // To bring it back, remove '55/20' from this list (the app and the report read the same `rules.systems` list).
 const DISABLED_SYSTEMS = ['55/20'];
 const SYSTEMS = ALL_SYSTEMS.filter((x) => !DISABLED_SYSTEMS.includes(x.key));
-// The universe is the first 100 scannable coins. Donchian only uses the first 50 of them; Ichimoku, CHoCH, BOS and the retracement list
-// cover all 100, and the app trims them back to 50 when Settings says so (each coin carries its rank in `universe.ranks`).
-const TOP_N = 200;
+// The universe is the first 250 scannable coins. Donchian only uses the first 50 of them; Ichimoku, CHoCH, BOS and the retracement list
+// cover all 250, and the app trims them back to 50, 100 or 200 when Settings says so (each coin carries its rank in `universe.ranks`).
+const TOP_N = 250;
 const DONCHIAN_TOP = 50;
 const HOUR = 3600e3, DAY = 86400e3;
 
@@ -65,7 +65,7 @@ const COINDCX_API_BASE = 'https://api.coindcx.com';
 const COINDCX_PUBLIC_BASE = 'https://public.coindcx.com';
 const ACTIVE_INSTRUMENTS_URL = `${COINDCX_API_BASE}/exchange/v1/derivatives/futures/data/active_instruments`;
 const FUTURES_CANDLES_URL = `${COINDCX_PUBLIC_BASE}/market_data/candlesticks`;
-// Two pages of 250 (ranks 1 to 500): about 224 of them are non-stablecoins CoinDCX lists as a USDT perp, so the top 200 is reached around rank 430.
+// Three pages of 250 (ranks 1 to 750). The top 200 was reached around rank 410 (Dec 2026), so the top 250 needs the third page.
 const COINGECKO_MARKETS = (page) => `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=${page}&sparkline=false`;
 const COINGECKO_STABLES = 'https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&category=stablecoins&order=market_cap_desc&per_page=250&page=1&sparkline=false';
 
@@ -131,14 +131,16 @@ function pairFor(symbol, instruments) {
 
 async function loadUniverse(instruments) {
   const cached = readJSON(TOP50_FILE);
-  // v: 4 = "200 scannable coins" (coins without a CoinDCX perp are skipped and replaced by the next ones). Each coin gets `u`, its place in the list.
+  // v: 5 = "250 scannable coins" (coins without a CoinDCX perp are skipped and replaced by the next ones). Each coin gets `u`, its place in the list.
   const withU = (u) => { u.coins.forEach((c, i) => { c.u = i + 1; }); return u; };
-  const fresh = cached && cached.v === 4 && cached.updated && Date.now() - Date.parse(cached.updated) < TOP50_MAX_AGE_MS;
+  const fresh = cached && cached.v === 5 && cached.updated && Date.now() - Date.parse(cached.updated) < TOP50_MAX_AGE_MS;
   if (fresh && !FORCE) { console.log('using cached top ' + TOP_N + ' (' + cached.updated + ')'); return withU(cached); }
   try {
     let markets = await fetchJSON(COINGECKO_MARKETS(1), { paced: false });
-    try { await sleep(2500); markets = markets.concat(await fetchJSON(COINGECKO_MARKETS(2), { paced: false })); }
-    catch (e) { console.warn('CoinGecko page 2 failed, using ranks 1 to 250 only: ' + e.message); }
+    for (const page of [2, 3]) {
+      try { await sleep(2500); markets = markets.concat(await fetchJSON(COINGECKO_MARKETS(page), { paced: false })); }
+      catch (e) { console.warn(`CoinGecko page ${page} failed, using ranks 1 to ${(page - 1) * 250} only: ` + e.message); break; }
+    }
     let stableIds = new Set();
     try { stableIds = new Set((await fetchJSON(COINGECKO_STABLES, { paced: false })).map((c) => c.id)); }
     catch (e) { console.warn('stablecoin category fetch failed, using the built-in list only: ' + e.message); }
@@ -148,7 +150,7 @@ async function loadUniverse(instruments) {
     const ranked = markets
       .filter((c) => !stableIds.has(c.id) && !EXCLUDED_SYMBOLS.has(String(c.symbol).toLowerCase()))
       .map((c, i) => ({ rank: i + 1, cgRank: c.market_cap_rank, symbol: String(c.symbol).toUpperCase(), name: c.name }));
-    const out = { v: 4, updated: new Date().toISOString(), coins: [], skipped: [] };
+    const out = { v: 5, updated: new Date().toISOString(), coins: [], skipped: [] };
     for (const c of ranked) {
       if (out.coins.length >= TOP_N) break;
       const m = pairFor(c.symbol, instruments);
@@ -715,7 +717,7 @@ async function main() {
   const next = {
     updated: new Date().toISOString(),
     rules: { systems: SYSTEMS, structure: STRUCT_STRATS, span: CHOCH_SPAN, structKeepClosedMs: STRUCT_KEEP_CLOSED_MS },
-    universe: { source: 'CoinGecko market-cap ranking excluding stablecoins, first 200 listed on CoinDCX as USDT perps (Donchian: the first 50); candles from CoinDCX', updated: universe.updated, scanned: universe.coins.length, donchianTop: DONCHIAN_TOP, ranks: Object.fromEntries(universe.coins.map((c) => [c.symbol, c.u])), skipped: universe.skipped },
+    universe: { source: 'CoinGecko market-cap ranking excluding stablecoins, first ' + TOP_N + ' listed on CoinDCX as USDT perps (Donchian: the first 50); candles from CoinDCX', updated: universe.updated, scanned: universe.coins.length, donchianTop: DONCHIAN_TOP, ranks: Object.fromEntries(universe.coins.map((c) => [c.symbol, c.u])), skipped: universe.skipped },
     timeframes: { ...((prev && prev.timeframes) || {}) },
   };
   ['1H', ...DISABLED_TIMEFRAMES].forEach((l) => delete next.timeframes[l]);   // not scanned: drop any copy left in the file
