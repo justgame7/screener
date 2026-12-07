@@ -368,6 +368,7 @@ const STRUCT_STRATS = [
   { key: 'CHoCH', kind: 'choch', tfs: { '4H': { mode: 'trail' }, '1D': { mode: 'struct' }, '1W': { mode: 'struct' } } },
   { key: 'BOS', kind: 'bos', tfs: { '4H': { mode: 'trail', riskCap: 5 }, '1D': { mode: 'struct', ema200: true }, '1W': { mode: 'struct' } } },
   { key: 'VolBO', kind: 'volbo', tfs: { '4H': { mode: 'trail', ema200: true }, '1D': { mode: 'struct' } } },   // Volume breakout, 4H + Daily (see volRun below)
+  { key: 'OBV', kind: 'obv', tfs: { '4H': { mode: 'struct', ema200: true }, '1D': { mode: 'struct' } } },       // OBV confirmation, 4H + Daily (see obvRun below)
 ];
 const CHOCH_SPAN = 3, CHOCH_TRAIL = 10, CHOCH_MIN_BARS = 60, SWEEP_EXPIRE = 10;
 // Per-timeframe override of how long a CLOSED CHoCH / BOS / Volume breakout trade stays in the alerts file. Empty: they follow the timeframe
@@ -520,6 +521,96 @@ function volForming(run, forming, periodMs, opt) {
   return out.map((o) => ({ ...o, candleTime: forming.t, closesAt: forming.t + periodMs }));
 }
 
+// ---------------- OBV confirmation (long only, 4H and Daily) ----------------
+// The same signal as Chart Studio's green OBV arrow: the close is above the highest close of the previous 20 candles AND On-Balance Volume is above
+// its highest value of those 20 candles. Price breaks out with volume behind it.
+// Entry: the close of that candle. Stop loss: the last confirmed swing low (fixed, checked on closes), skipped when it is more than 30% below entry.
+// Exit: a close below the newest swing low formed after entry (never lowered), as Daily CHoCH. On 4H the entry close must also be above the
+// 200-period EMA.
+// Trades carry div:true ("Divergence + OBV") when a bullish OBV divergence was confirmed in the 10 candles before entry: price made a lower swing
+// low while OBV made a higher one (swing = lowest low within 5 candles each side, so it is confirmed 5 candles later; swings 5 to 60 candles apart),
+// the same rule as Chart Studio's "OBV Bull" lines. The tag does not change the trade.
+// Backtest (100 coins, ~3 years Daily / ~11 months 4H, 0.2% round-trip fees):
+//   Daily: 948 trades, 33% won, +3.8% per trade, PF 1.45. With the divergence tag: 125 trades, 39% won, +8.1%, PF 2.25; without it +3.2%.
+//   4H (EMA200): 1568 trades, +0.5% per trade, PF 1.12; with the tag +1.3% (173 trades), without +0.4%. Without the EMA filter 4H loses.
+const OBV_LOOKBACK = 20, OBV_MAX_RISK = 30, OBV_DIV_PIVOT = 5, OBV_DIV_RECENT = 10;
+
+function obvSeries(c) {
+  const o = [0];
+  for (let i = 1; i < c.length; i++) o.push(o[i - 1] + (c[i].close > c[i - 1].close ? c[i].vol || 0 : c[i].close < c[i - 1].close ? -(c[i].vol || 0) : 0));
+  return o;
+}
+// confirmed bullish divergences: { b: second swing low, conf: the candle it was confirmed on }
+function obvBullDivs(c, o) {
+  const lb = OBV_DIV_PIVOT, lows = [], out = [];
+  for (let i = lb; i < c.length - lb; i++) {
+    let ok = true;
+    for (let j = i - lb; j <= i + lb && ok; j++) { if (j !== i && (j < i ? !(c[i].low < c[j].low) : !(c[i].low <= c[j].low))) ok = false; }
+    if (ok) lows.push(i);
+  }
+  for (let k = 1; k < lows.length; k++) {
+    const a = lows[k - 1], b = lows[k];
+    if (b - a >= 5 && b - a <= 60 && c[b].low < c[a].low && o[b] > o[a]) out.push({ b, conf: b + lb });
+  }
+  return out;
+}
+const obvDivAt = (divs, i) => divs.some((d) => d.conf <= i && i - d.conf <= OBV_DIV_RECENT);
+function obvSignal(c, o, i, px, ob) {
+  if (i < OBV_LOOKBACK + 1) return null;
+  let hc = -Infinity, ho = -Infinity;
+  for (let j = i - OBV_LOOKBACK; j < i; j++) { if (c[j].close > hc) hc = c[j].close; if (o[j] > ho) ho = o[j]; }
+  return px > hc && ob > ho ? { level: hc } : null;
+}
+
+function obvRun(c, opt) {
+  const n = c.length, sl = [], trades = [], ema = opt.ema200 ? emaSeries200(c) : null, o = obvSeries(c), divs = obvBullDivs(c, o);
+  let pos = null;
+  for (let i = 2 * CHOCH_SPAN + 20; i < n; i++) {
+    const p = i - CHOCH_SPAN;
+    let isL = true;
+    for (let j = p - CHOCH_SPAN; j <= p + CHOCH_SPAN; j++) { if (j !== p && c[j].low <= c[p].low) isL = false; }
+    if (isL) sl.push({ idx: p, p: c[p].low });
+    const k = c[i];
+    if (pos) {
+      for (let j = sl.length - 1; j >= 0; j--) { if (sl[j].idx <= pos.i) break; if (sl[j].p > pos.stop) pos.stop = sl[j].p; }
+      if (k.close < pos.stop) {
+        trades.push({ entryTime: pos.t, entryClose: pos.e, entryLevel: pos.level, sl: pos.stop0, status: 'closed', exitTime: k.t, exitClose: k.close, exitLevel: pos.stop,
+          exitReason: pos.stop > pos.stop0 + 1e-12 ? 'trail' : 'stop', resultPct: (k.close - pos.e) / pos.e * 100, div: pos.div });
+        pos = null;
+      }
+      continue;
+    }
+    const sig = obvSignal(c, o, i, k.close, o[i]);
+    if (!sig || !sl.length) continue;
+    if (ema && !(k.close > ema[i])) continue;
+    const stop0 = sl[sl.length - 1].p;
+    if (!(stop0 < k.close) || (k.close - stop0) / k.close * 100 > OBV_MAX_RISK) continue;
+    pos = { e: k.close, t: k.t, i, level: sig.level, stop0, stop: stop0, div: obvDivAt(divs, i) };
+  }
+  const open = pos ? { entryTime: pos.t, entryClose: pos.e, entryLevel: pos.level, sl: pos.stop0, status: 'open', stop: pos.stop, div: pos.div } : null;
+  return { trades, open, c, o, divs, sl, n, emaLast: ema ? ema[n - 1] : NaN };
+}
+
+// The still-open candle: already a new 20-candle closing high with OBV at a new high too (entry), or below the stop of an open trade (exit)?
+function obvForming(run, forming, periodMs, opt) {
+  if (!forming) return [];
+  const px = forming.close, out = [];
+  if (run.open) {
+    if (px < run.open.stop) {
+      out.push({ kind: 'exit', side: 'long', price: px, level: run.open.stop, exitReason: run.open.stop > run.open.sl + 1e-12 ? 'trail' : 'stop',
+        entryTime: run.open.entryTime, entryClose: run.open.entryClose, resultPct: (px - run.open.entryClose) / run.open.entryClose * 100, div: run.open.div });
+    }
+  } else if (run.sl.length && run.n) {
+    const prevC = run.c[run.n - 1].close, v = forming.vol || 0;
+    const ob = run.o[run.n - 1] + (px > prevC ? v : px < prevC ? -v : 0);
+    const stop0 = run.sl[run.sl.length - 1].p, sig = obvSignal(run.c, run.o, run.n, px, ob);
+    if (sig && stop0 < px && (px - stop0) / px * 100 <= OBV_MAX_RISK && !(opt.ema200 && !(px > run.emaLast))) {
+      out.push({ kind: 'entry', side: 'long', price: px, level: sig.level, sl: stop0, div: obvDivAt(run.divs, run.n) });
+    }
+  }
+  return out.map((o) => ({ ...o, candleTime: forming.t, closesAt: forming.t + periodMs }));
+}
+
 // ---------------- Retracement zone reference (not a strategy: no trades, just the swing levels) ----------------
 // Same maths as the 50% / 61.8% retracement screen in screener.html and screen.js:
 //   - swing points: a pivot high/low must be strictly beyond the wicks of the 3 candles on each side (RZ_SPAN), then extended to the highest high / lowest low printed since it
@@ -655,7 +746,7 @@ function scanCoin(coin, data, tf) {
   for (const st of STRUCT_STRATS) {
     const opt = st.tfs[tf.label];
     if (!opt || candles.length < CHOCH_MIN_BARS) continue;
-    const run = st.kind === 'volbo' ? volRun(candles, opt) : structRun(candles, st.kind, opt);
+    const run = st.kind === 'volbo' ? volRun(candles, opt) : st.kind === 'obv' ? obvRun(candles, opt) : structRun(candles, st.kind, opt);
     const keepFromS = Date.now() - (STRUCT_KEEP_CLOSED_MS[tf.label] || tf.keepClosedMs);
     const walkedC = run.trades.concat(run.open ? [run.open] : []);
     walkedC.forEach((t) => {
@@ -669,13 +760,15 @@ function scanCoin(coin, data, tf) {
         lastClose: round(last.close), lastTime: last.t,
         unrealizedPct: t.status === 'open' ? +((last.close - t.entryClose) / t.entryClose * 100).toFixed(2) : null,
         stop: t.status === 'open' ? round(t.stop) : null, sl: round(t.sl), exitReason: t.exitReason || null, sweep: t.sweep ? true : undefined,
+        div: t.div ? true : undefined,
       });
     });
-    (st.kind === 'volbo' ? volForming(run, data.forming, tf.periodMs, opt) : structForming(run, data.forming, tf.periodMs, opt)).forEach((f) => forming.push({
+    (st.kind === 'volbo' ? volForming(run, data.forming, tf.periodMs, opt) : st.kind === 'obv' ? obvForming(run, data.forming, tf.periodMs, opt) : structForming(run, data.forming, tf.periodMs, opt)).forEach((f) => forming.push({
       system: st.key, symbol: coin.symbol, name: coin.name, pair: coin.pair, mult: coin.mult, side: 'long', kind: f.kind,
       candleTime: f.candleTime, closesAt: f.closesAt, price: round(f.price), level: round(f.level),
       entryTime: f.entryTime || null, entryClose: round(f.entryClose), resultPct: f.resultPct == null ? null : +f.resultPct.toFixed(2),
       stop: null, sl: f.sl == null ? null : round(f.sl), exitReason: f.exitReason || null, sweep: f.sweep ? true : undefined,
+      div: f.div ? true : undefined,
     }));
   }
   const rz = retraceLeg(candles, data.forming);
